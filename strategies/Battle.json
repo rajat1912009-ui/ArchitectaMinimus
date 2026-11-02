@@ -1,0 +1,17 @@
+{
+  "services": [ "Battle" ],
+  "sequence": [
+      {
+          "loop": {
+              "count": "forever",
+              "do": [
+                  {
+                      "Battle": []
+                  }
+              ]
+          }
+      }
+}
+
+
+
