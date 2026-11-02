@@ -1,0 +1,379 @@
+# JSON Route System: Structure and Execution
+
+## 1. Overall architecture
+
+The system separates **route definition**, **command definitions**, and **execution logic**.
+
+- `strategies/*.json`: Defines the sequence of operations the manager should execute.
+- `config/abbreviations.json`: Defines the available instructions, actions, and persistent services, including their handlers and execution targets.
+- `config/coordinates.json`: Intended to hold named coordinate references.
+- `manager.py`: Entry point. Loads the selected route and configuration, starts declared services, executes the route, and handles cleanup.
+- `functions/manager_functions.py`: Contains the actual interpreter, instruction handlers, argument resolution, task execution, service management, and result handling.
+
+The central idea:
+
+**The route JSON describes WHAT should happen. The abbreviations JSON describes WHAT commands exist and HOW they are dispatched. The Python manager executes them.**
+
+This keeps the route independent of the underlying Python implementation.
+
+---
+
+## 2. Route JSON structure
+
+A route is a JSON object containing two main fields:
+
+```json
+{
+  "services": [],
+  "sequence": []
+}
+```
+
+### `services`
+
+A list of persistent services that must be started before route execution.
+
+Each entry is a service name defined under `services` in `abbreviations.json`.
+
+The manager starts each declared service and automatically sends its `enable` command if that service defines one.
+
+Services are started before the sequence begins and stopped during runtime cleanup.
+
+### `sequence`
+
+An ordered list of instructions.
+
+The manager executes each instruction sequentially, from top to bottom.
+
+Every instruction must be an object containing **exactly one command key**.
+
+For example:
+
+```json
+{
+  "click": [434, 865]
+}
+```
+
+Here:
+- `click` is the command name.
+- `[434, 865]` is its argument list.
+
+The command name is resolved through `abbreviations.json`. Its arguments are then resolved and passed to the appropriate handler.
+
+Instructions can contain nested sequences, allowing loops and conditions to construct more complex routes.
+
+---
+
+## 3. Instructions versus actions
+
+The abbreviations file separates commands into two categories:
+
+### Instructions
+
+Instructions control the flow of the route itself.
+
+The current instruction definitions are:
+
+| Instruction | Handler | Purpose |
+|---|---|---|
+| `loop` | `execute_loop` | Repeats a sequence a fixed number of times or forever |
+| `if` | `execute_condition` | Evaluates a condition and executes a matching branch |
+| `expect` | `execute_expect` | Checks whether a stored result matches an expected value |
+| `wait` | `execute_wait` | Waits for a result to match an expected value |
+| `exit` | `execute_exit` | Requests termination of the route |
+| `sleep` | `execute_sleep` | Pauses execution for a specified duration |
+| `while` | `execute_while` | Repeatedly executes a sequence while a condition remains true |
+
+Instruction definitions specify the Python handler responsible for executing them.
+
+The manager has a corresponding handler registry. The configured handler must match the registered handler for that instruction.
+
+### Actions
+
+Actions perform actual operations.
+
+Current action definitions:
+
+| Action | Handler | Target |
+|---|---|---|
+| `click` | `run_task` | `toolbox/clicker.sh` |
+| `battle` | `run_task` | `toolbox/battle.py` |
+| `detect_chapter` | `run_task` | `toolbox/detect_chapter.py` |
+
+An action definition specifies:
+- `handler`: How the manager should execute it.
+- `target`: The script or executable to run.
+
+For a `run_task` action, the manager launches the target as a one-shot subprocess, collects its output and exit code, and stores its result.
+
+Actions are not control-flow instructions. They perform work when called from the route.
+
+---
+
+## 4. Persistent services
+
+Services are different from ordinary actions.
+
+A service is a persistent process that the manager starts once and communicates with while it is running.
+
+A service definition contains:
+
+```json
+{
+  "target": "path/to/script.py",
+  "commands": {
+    "enable": "ENABLE",
+    "disable": "DISABLE",
+    "stop": "STOP"
+  }
+}
+```
+
+- `target`: Script that runs as the service.
+- `commands`: Maps readable command names to the actual strings sent through the service's standard input.
+
+The service communicates with the manager through standard input and standard output.
+
+The manager:
+1. Starts the process.
+2. Keeps its standard input open.
+3. Reads its output in a background thread.
+4. Sends commands through standard input.
+5. Receives output events and stores results.
+6. Stops the service during cleanup.
+
+The current result protocol recognizes `YES` and `NO` as Boolean results:
+- `YES` → `true`
+- `NO` → `false`
+
+Other output is still returned as an event, but does not automatically become a Boolean result.
+
+Services are useful when something needs to keep running and report state to the manager, rather than being launched and immediately terminated like a normal action.
+
+---
+
+## 5. Instruction arguments and nested sequences
+
+Arguments can be:
+- Lists
+- Dictionaries
+- Strings
+- Numbers
+- Booleans
+- `null`
+
+The manager recursively resolves arguments before executing an instruction.
+
+If a string matches a key in the coordinates dictionary, it is replaced with the corresponding coordinate value.
+
+Otherwise, the original value is preserved.
+
+This also works inside nested lists and dictionaries.
+
+For example, a route can use a named coordinate instead of repeatedly writing its numeric coordinates, provided that coordinate is available in the manager's coordinate dictionary.
+
+Numbers, Booleans, and `null` pass through unchanged.
+
+---
+
+## 6. Loop structure
+
+A loop uses two fields:
+
+```json
+{
+  "loop": {
+    "count": 5,
+    "do": [
+      {"click": [434, 865]},
+      {"sleep": [0.5]}
+    ]
+  }
+}
+```
+
+- `count`: Number of repetitions, or `"forever"`.
+- `do`: List of instructions to execute during each iteration.
+
+A loop can contain any valid sequence of instructions, including other loops and conditions.
+
+A loop with `"count": "forever"` continues until the route requests an exit.
+
+---
+
+## 7. Conditions and results
+
+The manager maintains runtime results produced by actions and services.
+
+These results can be checked by instructions.
+
+A basic condition compares a named result against an expected value:
+
+```json
+{
+  "result": "battle_detect",
+  "equals": true
+}
+```
+
+Conditions can also be combined using:
+
+- `not`: Negates a condition.
+- `all`: Requires every contained condition to be true.
+- `any`: Requires at least one contained condition to be true.
+
+Example:
+
+```json
+{
+  "all": [
+    {
+      "result": "battle_detect",
+      "equals": true
+    },
+    {
+      "result": "another_result",
+      "equals": false
+    }
+  ]
+}
+```
+
+### `if`
+
+An `if` instruction uses:
+- `condition`: Condition to evaluate.
+- `then`: Sequence executed when true.
+- `else`: Sequence executed when false.
+
+```json
+{
+  "if": {
+    "condition": {
+      "result": "battle_detect",
+      "equals": true
+    },
+    "then": [
+      {"battle": []}
+    ],
+    "else": [
+      {"sleep": [1]}
+    ]
+  }
+}
+```
+
+### `expect`
+
+Checks whether a stored result matches an expected value.
+
+Unlike `if`, a failed expectation raises an error and stops normal route execution.
+
+### `wait`
+
+Waits until a stored result matches the expected value.
+
+It can optionally accept a `timeout`. If the expected result is not received within that time, the manager raises a timeout error.
+
+### `while`
+
+Repeatedly executes its `do` sequence while its condition remains true.
+
+The manager refreshes pending service events between iterations and introduces a short polling delay of 0.1 seconds.
+
+---
+
+## 8. Execution lifecycle
+
+The current `manager.py` follows this general process:
+
+1. Parse the command-line strategy argument.
+2. Create the runtime state.
+3. Load the selected route.
+4. Load `abbreviations.json`.
+5. Validate that the route is a non-empty object or array.
+6. Initialize the coordinates dictionary.
+7. Start all services declared in the route.
+8. Execute the route's `sequence`.
+9. Shut down running services.
+10. Exit with an appropriate status code.
+
+The default strategy is `strategy1`.
+
+A strategy can also be selected by providing its JSON filename or a strategy name without the `.json` extension.
+
+Runtime state tracks:
+- Running services.
+- Completed one-shot tasks.
+- Stored results.
+- Whether the route has requested an exit.
+
+`exit` does not directly terminate Python. It sets the route-exit flag, allowing the manager to stop further sequence execution and perform centralized cleanup.
+
+---
+
+## 9. Example: `raids.json`
+
+The supplied example:
+
+```json
+{
+  "services": [
+    "battle"
+  ],
+  "sequence": [
+    {
+      "loop": {
+        "count": "forever",
+        "do": [
+          {"click": [434, 865]},
+          {"sleep": [0.5]},
+          {"click": [434, 865]},
+          {"sleep": [0.5]}
+        ]
+      }
+    }
+  ]
+}
+```
+
+Execution:
+
+1. Start the persistent `battle` service.
+2. Enter an infinite loop.
+3. Click `(434, 865)`.
+4. Sleep for 0.5 seconds.
+5. Click the same coordinate again.
+6. Sleep for another 0.5 seconds.
+7. Repeat until route execution is interrupted or an exit is requested.
+8. Shut down the service.
+
+This example demonstrates that routes can remain extremely small even when the manager supports considerably more complicated behaviour.
+
+---
+
+## 10. Important design principles
+
+- **Keep routes declarative:** JSON describes operations and their order, not Python implementation details.
+- **Keep command definitions centralized:** New instructions, actions, and services should be defined in the abbreviations configuration.
+- **Separate control flow from operations:** Instructions control execution; actions perform work.
+- **Use services for persistent processes:** Do not treat a long-running service like an ordinary one-shot task.
+- **Use results for communication:** Actions and services can produce results that later instructions evaluate.
+- **Allow nesting:** Instructions can contain sequences, which can themselves contain other instructions.
+- **Keep the manager generic:** Game-specific behaviour belongs in the scripts referenced by the abbreviations file, not in the generic route interpreter.
+- **Let the manager own lifecycle management:** Starting services, tracking execution, handling exits, and cleanup belong to the manager.
+
+## 11. Current implementation caveats
+
+These are observations about the supplied code, not assumptions about what the system is intended to do:
+
+1. `validate_route()` currently performs only basic validation. It checks that the route is a non-empty dictionary or list; it does not validate the complete instruction structure.
+2. `manager.py` currently initializes `coordinates = {}` but does not call `load_coordinates()`. Therefore, named coordinate resolution is implemented in the functions module, but the supplied entry point does not currently populate that dictionary.
+3. The supplied example declares `battle` as a persistent service, while `battle` is also defined as a one-shot action. These are separate execution modes that happen to use the same target script.
+4. `wait` and `while` depend on results being stored under the correct names. Service output and task output are handled differently, so their result formats matter.
+5. The route's `services` list is specifically for persistent services. It is not a list of every action that the route will use.
+
+---
+
+**In one sentence:** A route is an ordered, nestable description of instructions; instructions manage control flow, actions execute one-shot operations, services maintain persistent processes, and `abbreviations.json` connects readable command names to their Python handlers and targets.
